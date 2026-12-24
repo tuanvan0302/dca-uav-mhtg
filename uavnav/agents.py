@@ -24,6 +24,10 @@ KIND_NAMES = {STATIC: "static", CONST_VEL: "constant_velocity", PATROL: "patrol"
 
 CLASS_OF_KIND = np.array([0, 0, 0, 1, 2, 0])
 N_CLASS = 3
+# Largest acceleration (m/s^2) of each observable class: it bounds how far an obstacle bends away from the
+# straight line between two forecast nodes. Passive objects cannot be told apart, so the class takes the value
+# of its fastest member, the patrol drone: v_max * 2 pi / period_min = 3.6 * 2 pi / 2.8. Pillars do not move.
+ACCEL_OF_CLASS = np.array([8.1, 3.5, 4.0])
 H_SUB = 0.05          # obstacle integration step (s)
 Z_LO, Z_HI = 0.8, 5.0
 
@@ -219,6 +223,15 @@ class AgentWorld:
             return self.rec[-1][i] + (t - (len(self.rec) - 1) * H_SUB) * self.S["v"][i]
         f = x - k
         return (1 - f) * self.rec[k][i] + f * self.rec[k + 1][i]
+
+    def path(self, t0, dt):
+        """Recorded centers at t0, t0 + H_SUB, .., t0 + dt: (n + 1, M, 3); straight lines in between."""
+        k, n = int(round(t0 / H_SUB)), int(round(dt / H_SUB))
+        return np.array(self.rec[k:k + n + 1])
+
+    def accel_bounds(self):
+        """Acceleration bound of every obstacle, from its observable class (pillars: 0)."""
+        return np.where(self.vert, 0.0, ACCEL_OF_CLASS[self.cls])
 
     def truth_fns(self):
         """Per obstacle: t -> (true center, true radius)."""

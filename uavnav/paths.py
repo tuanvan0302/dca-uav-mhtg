@@ -22,10 +22,13 @@ AGENT_DATASET_V2 = DATASET_DIR / "agent_trajectories_v2.npz"  # train + held out
 CALIBRATION_DATASET_V2 = DATASET_DIR / "calibration_v2.npz"
 OCWM_CHECKPOINT_V2 = MODEL_DIR / "ocwm_v2.pt"
 RHO_TABLES_V2 = CALIBRATION_DIR / "rho_tables_v2.npz"
+# Closed-loop factors of the first world model, refitted with the planner of step P10.
+RHO_CLOSED_LOOP_V1R = CALIBRATION_DIR / "rho_closed_loop_v1r.json"
 RHO_CLOSED_LOOP_V2 = CALIBRATION_DIR / "rho_closed_loop_v2.json"
 
 # A model set = world model + rho tables (both forecasters) + closed-loop factors.
 MODEL_SETS = {
     "v1": dict(checkpoint=OCWM_CHECKPOINT, rho_tables=RHO_TABLES, closed_loop=RHO_CLOSED_LOOP),
+    "v1r": dict(checkpoint=OCWM_CHECKPOINT, rho_tables=RHO_TABLES, closed_loop=RHO_CLOSED_LOOP_V1R),
     "v2": dict(checkpoint=OCWM_CHECKPOINT_V2, rho_tables=RHO_TABLES_V2, closed_loop=RHO_CLOSED_LOOP_V2),
 }

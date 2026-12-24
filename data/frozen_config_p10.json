@@ -1,0 +1,41 @@
+{
+ "created": "2026-12-23",
+ "N": 1,
+ "rho_quantile": 0.9,
+ "K": 16,
+ "cem_period": 4,
+ "gamma_v": 30.0,
+ "seed": 0,
+ "rho_scale": true,
+ "rho_cap": 2.0,
+ "model_set": "v1",
+ "cem_cycles": 2,
+ "cem_std_z": 0.6,
+ "timing": "deterministic",
+ "main_sensor": "sphere10",
+ "planner": {
+  "K": 16,
+  "dt": 0.25,
+  "alpha": 1.0,
+  "beta": 0.5,
+  "gamma": 30.0,
+  "gamma_v": 30.0,
+  "a_stop": 2.0,
+  "z_floor": 0.8,
+  "z_ceil": 10.0,
+  "w_band": 20.0,
+  "d_safe": 0.5,
+  "tau": 1000.0,
+  "rounds": 1,
+  "restart": false,
+  "near_margin": 2.0
+ },
+ "sha256": {
+  "data/models/ocwm.pt": "226861fe6c27aaeb3ed914036c42b570be655741007593bb1289376ed0abd028",
+  "data/calibration/rho_tables.npz": "9faa261168db9621748dc15a620646cdc80e4337efbf2d268b11c9ce853be9cd",
+  "data/calibration/rho_closed_loop.json": "1ba02927e2d0911d310c6538c12e13d452f5315ddd08c45a15145914af274af4"
+ },
+ "sources": [
+  "results/P10_choice.json"
+ ]
+}

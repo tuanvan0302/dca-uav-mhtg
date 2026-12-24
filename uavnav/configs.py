@@ -8,21 +8,16 @@ sensor. The *_nomem / *_cvmem methods are ablations of the memory.
 from dataclasses import dataclass
 
 from uavnav.planning.dca import PlannerParams
-from uavnav.scenes import Z_CEIL, Z_CRUISE
+from uavnav.scenes import Z_CEIL
 
 RHO_CAP = 0.6   # cap on rho_k fed to DCA (m), shared by every non-ideal method; chosen on the validation scenes
 DEFAULT_K = 16          # DCA horizon (steps of 0.25 s)
 DEFAULT_GAMMA_V = 30.0  # terminal velocity weight
 
 
-DEFAULT_TAU0 = 1000.0   # initial DCA penalty: with an iteration cap the penalty must bind from the first iteration
-
-
 def planner_params(K=DEFAULT_K, gamma_v=DEFAULT_GAMMA_V, **overrides):
-    """Standard DCA parameters: flight band 0.8-10 m (soft, weight 20), cruise altitude
-    5 m (weight 1), fixed objective weights, initial penalty DEFAULT_TAU0."""
-    kw = dict(z_ceil=Z_CEIL, w_band=20.0, z_cruise=Z_CRUISE, w_cruise=1.0, K=K, gamma_v=gamma_v,
-              tau0=DEFAULT_TAU0)
+    """Standard DCA parameters: flight band 0.8-10 m, fixed objective weights, one DCA round per call."""
+    kw = dict(z_ceil=Z_CEIL, K=K, gamma_v=gamma_v)
     kw.update(overrides)
     return PlannerParams(**kw)
 

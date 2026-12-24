@@ -4,9 +4,8 @@ Two timing modes.
 
 Deterministic (default, used for all main results): every plan takes effect a fixed
 number of control cycles after it was started (L = 1; CEM_CYCLES for a call that also runs
-CEM) and DCA stops after at most `dca_iters` iterations in total (instead of a wall-clock
-budget). Results depend only on the seed, never on the machine. `dca_iters` is chosen so
-that a planning call fits in its cycles on the reference machine (see the timing report).
+CEM). Every DCA call runs a fixed number of rounds (one by default). Results depend only on
+the seed, never on the machine; compute times are measured and reported.
 
 Realtime: compute time advances the simulation clock, like a real system.
 
@@ -21,8 +20,6 @@ Realtime: compute time advances the simulation clock, like a real system.
     it takes effect (rolling the current state through the commands executed in
     between) and from obstacle forecasts shifted accordingly; the expected latency is
     the previous one. A late plan is aligned in time (U[s - start] is used).
-  * DCA has a time budget (budget_frac * dt minus the time CEM used): it stops after the
-    iteration that exceeds the budget and returns the last iterate.
   * The CBF QP (3 + M + 1 variables, milliseconds) is assumed to fit in the control
     cycle; its time is measured and reported.
 
@@ -35,11 +32,12 @@ import numpy as np
 
 from uavnav import envelope as env
 from uavnav.agents import KIND_NAMES, PILLAR, STATIC
+from uavnav.clearance import point_clearance, step_clearance
 from uavnav.dynamics import energy_increment, step
 from uavnav.paths import MODEL_SETS, OCWM_CHECKPOINT
 from uavnav.planning.cbf import LOOKAHEAD_S as CBF_LOOKAHEAD_S, cbf_filter
 from uavnav.planning.cem import cem_plan, extend_to_goal, straight_seed
-from uavnav.planning.dca import PlannerParams, plan
+from uavnav.planning.dca import PlannerParams, plan, rollout
 from uavnav.predictors import forecast_for_dca, make_predictor, rho_for
 from uavnav.rho import FRESH, ClosedLoopScale, RhoModel
 from uavnav.sensing import _heading, surely_visible, visible_mask
@@ -54,10 +52,8 @@ def lead_cycles(cem_call):
     return CEM_CYCLES if cem_call else 1
 
 
-# With a cruise altitude (prm.z_cruise), CEM penalizes altitude deviation w * sum (z - z_cruise)^2
-# and samples vertical accelerations narrower than horizontal ones (std_z < std_xy = 1.5):
-# dodge sideways by default, climb only when needed.
-CEM_W_CRUISE = 0.1
+# CEM starts with vertical accelerations sampled narrower than horizontal ones (std_z < std_xy = 1.5).
+# This only shapes the first sample: no altitude is preferred by the cost.
 CEM_STD_Z = 0.6
 MEM_RHO_MAX = 2.5     # current rho above this -> uncertainty tube too wide, forget the obstacle
 RHO_FRESH = 0.1       # rho of a freshly measured obstacle (2 sigma); the excess is uncertainty from hiding
@@ -73,28 +69,10 @@ def _shift_obstacles(obs, lead):
             for ob in obs]
 
 
-def _shift_traj(P, s):
-    """Shift a trajectory s steps forward, repeating the last point."""
-    if s <= 0:
-        return P.copy()
-    s = min(s, len(P) - 1)
-    return np.vstack([P[s:], np.repeat(P[-1:], s, axis=0)])
-
-
-def clearance_along(p_a, p_b, truth_mid, truth_end, vert=None, return_index=False):
-    """Smallest clearance on the executed segment, sampled at its midpoint and end
-    against the true obstacles at the corresponding times (pillars: horizontal).
-    return_index: also return the index of the closest obstacle (None if there is none)."""
-    best, arg = np.inf, None
-    for pos, truth in ((0.5 * (p_a + p_b), truth_mid), (p_b, truth_end)):
-        for i, (c, r) in enumerate(truth):
-            d = pos - c
-            if vert is not None and vert[i]:
-                d = d[:2]
-            di = float(np.linalg.norm(d) - r)
-            if di < best:
-                best, arg = di, i
-    return (best, arg) if return_index else best
+def _shift_plan(U, s):
+    """Accelerations of a plan started s steps earlier, with zeros for the new steps."""
+    s = min(max(s, 0), len(U))
+    return np.vstack([U[s:], np.zeros((s, 3))])
 
 
 FC_HORIZONS = (4, 8, 16)          # forecast horizons logged (steps after the measurement)
@@ -150,7 +128,7 @@ def _forecast_velocities(fc, s, gid, vert, W, dt):
 
 
 def run_episode(scene, method, prm=None, sensor=None, seed=0, timing="deterministic", dca_iters=None,
-                compute_scale=1.0, budget_frac=0.8, checkpoint=OCWM_CHECKPOINT, verbose=False, log=False,
+                compute_scale=1.0, checkpoint=OCWM_CHECKPOINT, verbose=False, log=False,
                 log_timing=False, rho_quantile=None, rho_cap="method", retime=1, cem_period=CEM_PERIOD,
                 log_forecast=False, rho_scale=False, model_set=None, cbf_a_brake=None, cbf_lookahead=None,
                 on_step=None):
@@ -163,11 +141,10 @@ def run_episode(scene, method, prm=None, sensor=None, seed=0, timing="determinis
     effect at step s, -1 = none). Logging never changes the result.
     on_step: called with the simulated time (s) after every control cycle (progress display).
 
-    timing: "deterministic" (latency 1 cycle, CEM_CYCLES for a call that runs CEM; DCA capped
-    at dca_iters iterations, None = run DCA to convergence) or "realtime" (latency from the
-    measured compute time x compute_scale; the DCA wall-clock budget is budget_frac of the
-    call's nominal cycles).
-    log_timing: add the per-plan compute times (other, CEM, DCA seconds, DCA iterations).
+    timing: "deterministic" (latency 1 cycle, CEM_CYCLES for a call that runs CEM) or "realtime"
+    (latency from the measured compute time x compute_scale).
+    dca_iters: DCA rounds per call (None = prm.rounds).
+    log_timing: add the per-plan compute times (other, CEM, DCA seconds, cone programs solved).
     rho_quantile: use the calibrated rho tables at this quantile for both forecasters
     (None = filter covariance for Kalman, checkpoint tables for OC-WM).
     rho_cap: cap on rho fed to DCA; "method" = the method's own value.
@@ -187,11 +164,11 @@ def run_episode(scene, method, prm=None, sensor=None, seed=0, timing="determinis
         raise ValueError(f"unknown timing mode: {timing}")
     deterministic = timing == "deterministic"
     prm = prm or PlannerParams()
-    if deterministic:
-        prm = replace(prm, iter_cap=dca_iters, time_budget=None)
+    if dca_iters is not None:
+        prm = replace(prm, rounds=int(dca_iters))
     zc = scene.meta.get("z_ceil") if scene.meta else None
     if zc is not None:                           # per-scene flight band (e.g. a tunnel)
-        prm = replace(prm, z_ceil=float(zc), z_cruise=float(scene.meta.get("z_cruise", prm.z_cruise)))
+        prm = replace(prm, z_ceil=float(zc))
     dt, K = prm.dt, prm.K
     rng = np.random.default_rng(seed)
     rng_fast = np.random.default_rng(seed + 100_000)
@@ -206,8 +183,7 @@ def run_episode(scene, method, prm=None, sensor=None, seed=0, timing="determinis
     rng_fc = np.random.default_rng(seed + 200_000)
     vert = world.vert
     has_vert = bool(vert.any())
-    cruise = prm.z_cruise is not None
-    cem_kw = dict(z_cruise=prm.z_cruise, w_cruise=CEM_W_CRUISE, std_z=CEM_STD_Z) if cruise else {}
+    acc_all = world.accel_bounds()             # per obstacle, from its observable class
     ms = MODEL_SETS[model_set] if model_set is not None else None     # world model + rho tables + factors
     if ms is not None:
         checkpoint = ms["checkpoint"]
@@ -281,13 +257,14 @@ def run_episode(scene, method, prm=None, sensor=None, seed=0, timing="determinis
     # lead: expected latency (cycles) of the next call of each kind (fixed when deterministic,
     # last measured latency in realtime).
     lead = {False: 1, True: CEM_CYCLES}
-    last_P, last_start = None, 0
+    last_U, last_start = None, 0
     last_cem_call = None                      # step at which the last CEM call started
     min_clear, min_obj, contact = np.inf, None, None
+    clear_kind = {}                                   # smallest true clearance per obstacle kind
     compute_times, latencies, solve_times, cem_times, cbf_times = [], [], [], [], []
     nominal_lat = []                                  # nominal cycles of each call
     plan_timing = []                                  # per plan: (other s, CEM s, DCA s, DCA iterations)
-    iter_counts, budget_hits, plan_fail = [], 0, 0
+    iter_counts, solver_fail, plan_fail, n_restart = [], 0, 0, 0
     cbf_slack_total = 0.0
     steps = 0
     reached = False
@@ -453,7 +430,8 @@ def run_episode(scene, method, prm=None, sensor=None, seed=0, timing="determinis
                 new_coarse = None
                 t_cem, t_dca, n_it = 0.0, 0.0, 0
                 t_rep = 0.0                             # total time of all repeated CEM / DCA solves
-                seed_time = None                        # time-consistent initial guess from CEM
+                seed_U = None                           # accelerations of the warm-start trajectory
+                ids_ = idx if idx is not None else np.arange(len(world.r))
                 predictor = None
                 if fc_mode != "kalman":
                     mkw = {}
@@ -475,10 +453,11 @@ def run_episode(scene, method, prm=None, sensor=None, seed=0, timing="determinis
                         Pb, Vb, _cost = cem_plan(
                             ps, vs, goal, predictor, radii_est, prefix, dt=dt,
                             rng=np.random.default_rng(seed * 1000 + steps), z_floor=prm.z_floor,
-                            z_band=z_band, vert=vert_k, **cem_kw)
+                            z_band=z_band, vert=vert_k, std_z=CEM_STD_Z, acc=acc_all[ids_])
                         reps_t.append(time.perf_counter() - tc)
                     new_coarse = Pb
-                    seed_time, _ = extend_to_goal(Pb, Vb, goal, K - (len(Pb) - 1), dt)
+                    _, V_seed = extend_to_goal(Pb, Vb, goal, K - (len(Pb) - 1), dt)
+                    seed_U = np.diff(V_seed[:K + 1], axis=0) / dt
                     t_cem = float(np.median(reps_t))
                     t_rep += float(np.sum(reps_t))
                     cem_times.append(t_cem)
@@ -487,21 +466,16 @@ def run_episode(scene, method, prm=None, sensor=None, seed=0, timing="determinis
                 fc_new = None
                 fc_entry = None
                 if use_dca:
-                    if seed_time is not None:
-                        seed_P = seed_time
-                    elif last_P is not None:
-                        seed_P = _shift_traj(last_P, start - last_start)
-                    else:
-                        seed_P = None
+                    if seed_U is None and last_U is not None:
+                        seed_U = _shift_plan(last_U, start - last_start)
                     if predictor is not None:            # learned / ideal forecasts replace Kalman
-                        cond = seed_P if seed_P is not None else straight_seed(ps, goal, K, dt)
+                        cond = rollout(ps, vs, seed_U, dt)[0] if seed_U is not None else straight_seed(ps, goal, K, dt)
                         obs_plan = forecast_for_dca(predictor, prefix, cond, radii_est,
                                                     rho_for(fc_mode, predictor, obs_now), K, dt, vert_k)
                         if fc_cbf:
                             gid = idx if idx is not None else np.arange(len(world.r))
                             fc_new = (start, {int(gid[j]): np.asarray(ob["centers"], float)
                                               for j, ob in enumerate(obs_plan)})
-                    ids_ = idx if idx is not None else np.arange(len(world.r))
                     moving = [j for j in range(len(obs_plan)) if not fixed[ids_[j]]]
                     hid_ = [bool(rem_k is not None and rem_k[j]) for j in range(len(obs_plan))]
                     if scale is not None:                # closed-loop recalibration of rho
@@ -532,24 +506,21 @@ def run_episode(scene, method, prm=None, sensor=None, seed=0, timing="determinis
                         fc_entry = dict(start=start, ids=[int(ids_[j]) for j in moving],
                                         centers=[np.asarray(obs_plan[j]["centers"], float) for j in moving],
                                         rho=[np.asarray(obs_plan[j]["rho"], float) for j in moving])
-                    if deterministic:
-                        reps_t = []
-                        for _ in range(max(1, retime)):
-                            res = plan(ps, vs, goal, obs_plan, prm, seed_P=seed_P)
-                            reps_t.append(res.solve_time)
-                        res.solve_time = float(np.median(reps_t))
-                        t_rep += float(np.sum(reps_t))
-                    else:
-                        used = time.perf_counter() - w0
-                        budget = max(budget_frac * lead_cycles(cem_due) * dt / compute_scale - used, 0.0)
-                        res = plan(ps, vs, goal, obs_plan, replace(prm, time_budget=budget), seed_P=seed_P)
+                    obs_plan = [dict(ob, acc=float(acc_all[ids_[j]])) for j, ob in enumerate(obs_plan)]
+                    reps_t = []
+                    for _ in range(max(1, retime)):
+                        res = plan(ps, vs, goal, obs_plan, prm, seed_U=seed_U)
+                        reps_t.append(res.solve_time)
+                    res.solve_time = float(np.median(reps_t))
+                    t_rep += float(np.sum(reps_t))
                     t_dca, n_it = res.solve_time, res.iterations
                     solve_times.append(res.solve_time)
                     iter_counts.append(res.iterations)
-                    budget_hits += int(res.budget_hit)
+                    solver_fail += int(not res.solved)
+                    n_restart += int(res.restarted)
                     plan_fail += int(not res.success)
                     U_new = res.U
-                    last_P, last_start = res.P, start
+                    last_U, last_start = res.U, start
                 wall = time.perf_counter() - w0
                 if retime > 1:                          # other = wall minus every repeated solve
                     wall = wall - t_rep + t_cem + t_dca
@@ -586,7 +557,7 @@ def run_episode(scene, method, prm=None, sensor=None, seed=0, timing="determinis
             trace["obs_r"].append(np.array([r for _, r in tr]))
             trace.setdefault("vis", []).append(np.ones(len(tr), dtype=bool) if vis_now is None
                                                else (vis_now | seen_fixed))
-            trace.setdefault("clear", []).append(clearance_along(p, p, tr, tr, vert))
+            trace.setdefault("clear", []).append(point_clearance(p, trace["obs_c"][-1], world.r, vert))
             trace.setdefault("cbf", []).append(bool(np.linalg.norm(np.asarray(u) - u_nom_now) > 0.05))
             trace.setdefault("hd", []).append(_heading(p, v, goal))
             if mem_mode:
@@ -608,10 +579,14 @@ def run_episode(scene, method, prm=None, sensor=None, seed=0, timing="determinis
             trace.setdefault("fc_idx", []).append(len(fc_log) - 1)
         p_new, v_new = step(p, v, u, dt)
         world.advance(dt, p, v, p_new, v_new)        # obstacles react to the TRUE UAV motion
-        c_step, c_obj = clearance_along(p, p_new, truth_at(t_now + 0.5 * dt), truth_at(t_now + dt), vert,
-                                        return_index=True)
+        c_all = step_clearance(p, v, u, dt, world.path(t_now, dt), world.r, vert)      # at every time of the step
+        c_obj = int(c_all.argmin()) if len(c_all) else None
+        c_step = float(c_all[c_obj]) if len(c_all) else np.inf
         if c_step < min_clear:
             min_clear, min_obj = c_step, c_obj
+        for i_, c_ in enumerate(c_all):
+            if c_ < clear_kind.get(kind_names[i_], np.inf):
+                clear_kind[kind_names[i_]] = float(c_)
         if contact is None and c_step < 0:           # first contact: which object, in which situation
             rel = world.pos(c_obj, t_now + dt) - p_new
             if vert[c_obj]:
@@ -651,10 +626,11 @@ def run_episode(scene, method, prm=None, sensor=None, seed=0, timing="determinis
     out = {
         "scenario": scene.name, "config": method.key,
         "timing": timing, "compute_scale": None if deterministic else compute_scale,
-        "dca_iter_cap": prm.iter_cap if deterministic else None,
+        "dca_iter_cap": prm.rounds,
         "reached": bool(reached),
         "min_clearance": None if not np.isfinite(min_clear) else _r(min_clear),
         "min_clear_kind": None if min_obj is None else kind_names[min_obj],
+        "min_clear_by_kind": {k: _r(c) for k, c in sorted(clear_kind.items())},
         "contact": contact,
         "flight_time_s": round(steps * dt, 2),
         "steps": steps,
@@ -667,7 +643,8 @@ def run_episode(scene, method, prm=None, sensor=None, seed=0, timing="determinis
         "mean_solve_s": _r(np.mean(solve_times)) if solve_times else None,
         "mean_cem_s": _r(np.mean(cem_times)) if cem_times else None,
         "mean_dca_iters": _r(np.mean(iter_counts), 1) if iter_counts else None,
-        "budget_hits": budget_hits,
+        "solver_failures": solver_fail,
+        "restarts": n_restart,
         "plan_not_converged": plan_fail,
         "max_cbf_ms": _r(1000 * np.max(cbf_times), 2) if cbf_times else None,
         "cbf_slack_total": _r(cbf_slack_total, 4),
@@ -683,7 +660,6 @@ def run_episode(scene, method, prm=None, sensor=None, seed=0, timing="determinis
         "climb_total_m": _r(float(np.sum(np.maximum(dz, 0.0))), 2),
         "descent_max_ms": _r(float(max(0.0, -vzs.min())), 2),
         "vz_reversals": int(np.sum(sg[1:] != sg[:-1])) if len(sg) > 1 else 0,
-        "z_dev_mean_m": (_r(float(np.mean(np.abs(zf - prm.z_cruise))), 2) if cruise else None),
         "sensor": None if sensor is None else sensor.name,
         "mean_known_obs": (_r(float(np.mean(n_known)), 2) if sensor is not None and n_known else None),
         "mean_mem_obs": (_r(float(np.mean(n_mem)), 2) if mem_mode and n_mem else None),
@@ -711,7 +687,7 @@ def run_episode(scene, method, prm=None, sensor=None, seed=0, timing="determinis
         out["cbf_timing"] = [round(x, 6) for x in cbf_times]
     if log:
         trace["t"].append(steps * dt); trace["p"].append(p.copy())
-        trace["clear"].append(clearance_along(p, p, truth_at(steps * dt), truth_at(steps * dt), vert))
+        trace["clear"].append(point_clearance(p, [c for c, _ in truth_at(steps * dt)], world.r, vert))
         trace["fc"] = fc_log
         out["trace"] = trace
     return out

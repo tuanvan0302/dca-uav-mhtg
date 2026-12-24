@@ -1,0 +1,15 @@
+[project]
+name = "uavnav"
+version = "0.1.0"
+description = "UAV obstacle avoidance with DCA trajectory optimization, an object-centric latent world model and a CBF safety filter"
+requires-python = ">=3.12"
+
+[tool.setuptools.packages.find]
+include = ["uavnav*", "demoapp*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+markers = [
+    "slow: runs full closed-loop episodes",
+]

@@ -1,0 +1,15 @@
+# Pinned versions: numerical results are reproducible only with the same library versions.
+numpy==2.5.1
+scipy==1.18.1
+osqp==1.1.3
+clarabel==0.11.1
+torch==2.13.0  # CPU build: pip install torch==2.13.0 --index-url https://download.pytorch.org/whl/cpu
+matplotlib==3.11.2
+pytest
+# Demo app (python -m demoapp); not needed for the experiments
+pyside6-essentials==6.12.1
+pyvista==0.49.3
+pyvistaqt==0.14.1
+vtk==9.7.2
+imageio==2.38.2
+imageio-ffmpeg==0.8.2

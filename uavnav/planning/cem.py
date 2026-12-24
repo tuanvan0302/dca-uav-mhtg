@@ -6,6 +6,10 @@ exact double-integrator physics). The best candidate becomes a time-consistent i
 guess for DCA. Candidates are kept inside the flight envelope by construction: sampled
 accelerations are projected into the acceleration envelope and the rollout projects
 every velocity into the velocity envelope.
+
+Obstacle cost: the distance is taken over the whole step, not at the nodes only. Between two nodes
+the relative position stays within ||u_k|| dt^2 / 8 (bending of the UAV) of the straight line between
+its node values; the bending of the obstacle (acc dt^2 / 8) is part of the required distance.
 """
 import numpy as np
 
@@ -42,22 +46,29 @@ def extend_to_goal(P, V, goal, n_more, dt, v_cruise=1.5):
     return np.array(P), np.array(V)
 
 
+def segment_distance(X):
+    """Distance from the origin to the segment between consecutive points of X (..., n + 1, 3) -> (..., n)."""
+    a, d = X[..., :-1, :], np.diff(X, axis=-2)
+    t = np.clip(-(a * d).sum(-1) / np.maximum((d * d).sum(-1), 1e-14), 0.0, 1.0)
+    return np.linalg.norm(a + t[..., None] * d, axis=-1)
+
+
 def cem_plan(p, v, goal, predictor, radii, prefix_P, dt=0.25, horizon=16, pop=200,
              elites=40, iters=4, z_floor=0.8, z_band=None, rng=None,
-             z_cruise=None, w_cruise=0.0, std_z=None, vert=None):
+             std_z=None, vert=None, acc=None):
     """CEM with obstacles reacting to EACH candidate. prefix_P: (L+1, 3) UAV trajectory
     from now until the plan takes effect (shared by all candidates); the predictor rolls
     out from now. Returns (P_best (H+1, 3), V_best, cost).
 
-    z_cruise / w_cruise penalize deviation from cruise altitude; std_z narrows the
-    vertical sampling; vert (M,) marks pillars."""
+    std_z: initial standard deviation of the vertical accelerations (None = as the horizontal
+    ones); vert (M,) marks pillars; acc (M,) acceleration bounds of the obstacles (None = 0)."""
     rng = rng or np.random.default_rng(0)
     L = len(prefix_P) - 1
     mean = np.zeros((horizon, 3)); std = np.full((horizon, 3), 1.5)
     if std_z is not None:
         std[:, 2] = std_z
     vert = np.zeros(len(radii), dtype=bool) if vert is None else np.asarray(vert, bool)
-    r = np.asarray(radii, dtype=float)
+    need = np.asarray(radii, dtype=float) + D_SAFE + (0.0 if acc is None else np.asarray(acc, float) * dt * dt / 8)
     best = (None, None, np.inf)
     lo, hi = (z_floor, np.inf) if z_band is None else z_band
     for _ in range(iters):
@@ -65,18 +76,16 @@ def cem_plan(p, v, goal, predictor, radii, prefix_P, dt=0.25, horizon=16, pop=20
         P, V, A = phys_rollout(p, v, A, dt)
         full = np.concatenate([np.repeat(prefix_P[None, :-1], pop, axis=0), P], axis=1)
         C = predictor.rollout(full, dt)[:, :, L:]                     # (pop, M, H+1, 3)
-        dv = P[:, None, 1:] - C[:, :, 1:]
+        rel = P[:, None] - C
         if vert.any():
-            dv[:, vert, :, 2] = 0.0                                    # pillar: horizontal distance
-        d = np.linalg.norm(dv, axis=-1)                               # (pop, M, H)
-        viol = np.maximum(0.0, r[None, :, None] + D_SAFE - d)
+            rel[:, vert, :, 2] = 0.0                                   # pillar: horizontal distance
+        d = segment_distance(rel) - np.linalg.norm(A, axis=-1)[:, None] * dt * dt / 8     # (pop, M, H)
+        viol = np.maximum(0.0, need[None, :, None] - d)
         cost = 10.0 * (viol ** 2).sum(axis=(1, 2))
         cost += 0.1 * np.linalg.norm(P[:, 1:] - goal, axis=-1).sum(axis=1)
         cost += 1.0 * np.linalg.norm(P[:, -1] - goal, axis=-1)
         zb = np.maximum(0.0, lo - P[:, 1:, 2]) + np.maximum(0.0, P[:, 1:, 2] - hi)
         cost += 200.0 * (zb + zb ** 2).sum(axis=1)
-        if z_cruise is not None and w_cruise > 0:
-            cost += w_cruise * ((P[:, 1:, 2] - z_cruise) ** 2).sum(axis=1)
         el = np.argsort(cost)[:elites]
         if cost[el[0]] < best[2]:
             best = (P[el[0]].copy(), V[el[0]].copy(), float(cost[el[0]]))
